@@ -69,7 +69,7 @@ struct FilesScreen: View {
         switch url.pathExtension.lowercased() {
         case "stl", "obj", "ply":
             viewer = ViewerTarget(url: url)
-        case "usdz", "png", "txt", "pdf":
+        case "usdz", "png", "txt", "pdf", "json":
             preview = url
         default:
             break
@@ -95,6 +95,7 @@ struct FilesScreen: View {
         case "png": return "map"
         case "pdf": return "doc.richtext"
         case "txt": return "ruler"
+        case "json": return "house"
         default: return "doc"
         }
     }

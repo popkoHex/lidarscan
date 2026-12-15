@@ -1,9 +1,20 @@
 import SwiftUI
 import RoomPlan
+import ARKit
 import UIKit
 import simd
 
-/// Ruimte scannen met Apple RoomPlan: 3D-model (USDZ), plattegrond (PNG) en maten (TXT).
+/// Eén gescande ruimte binnen een woningscan. Alle ruimtes van één sessie delen hetzelfde
+/// AR-assenstelsel, zodat ze in PrepPro meteen op de goede plek naast elkaar liggen.
+struct ScannedRoom: Identifiable {
+    let id = UUID()
+    var name: String
+    var story: Int
+    let room: CapturedRoom
+}
+
+/// Ruimte(s) scannen met Apple RoomPlan: PDF, 3D-model (USDZ), plattegrond (PNG), maten (TXT)
+/// en een woningbestand voor PrepPro (.preppro.json) met muren, deuren, ramen en objecten.
 final class RoomController: NSObject, ObservableObject, RoomCaptureViewDelegate {
     // RoomCaptureViewDelegate vereist NSSecureCoding
     static var supportsSecureCoding: Bool { true }
@@ -17,33 +28,55 @@ final class RoomController: NSObject, ObservableObject, RoomCaptureViewDelegate 
         return v
     }()
 
+    @Published var sessionActive = false // AR-sessie loopt (tussen ruimtes door blijft hij aan)
     @Published var isScanning = false
     @Published var isProcessing = false
-    @Published var room: CapturedRoom?
+    @Published var rooms: [ScannedRoom] = []
     @Published var planImage: UIImage?
     @Published var report = ""
     @Published var message = ""
+    @Published var nextName = "Woonkamer"
+    @Published var nextStory = 0
 
     var isSupported: Bool { RoomCaptureSession.isSupported }
 
-    func start() {
+    static let suggestions = ["Woonkamer", "Keuken", "Hal", "Toilet", "Badkamer", "Slaapkamer", "Overloop", "Berging", "Meterkast", "Zolder"]
+
+    /// Nieuwe woning: lijst leeg, eerste ruimte scannen.
+    func startHouse() {
         guard isSupported else {
             message = "RoomPlan wordt niet ondersteund op dit toestel."
             return
         }
-        room = nil
+        rooms = []
         planImage = nil
         report = ""
         message = ""
+        scanNext()
+    }
+
+    /// Volgende ruimte in dezelfde sessie: de AR-sessie liep door, dus dezelfde coördinaten.
+    func scanNext() {
+        message = ""
         captureView.captureSession.run(configuration: RoomCaptureSession.Configuration())
+        sessionActive = true
         isScanning = true
     }
 
     func stop() {
         guard isScanning else { return }
-        captureView.captureSession.stop()
+        // AR-sessie NIET pauzeren: dan houdt de volgende ruimte hetzelfde assenstelsel.
+        captureView.captureSession.stop(pauseARSession: false)
         isScanning = false
         isProcessing = true
+    }
+
+    /// Helemaal klaar: camera uit.
+    func endSession() {
+        if isScanning { captureView.captureSession.stop() }
+        captureView.captureSession.arSession.pause()
+        isScanning = false
+        sessionActive = false
     }
 
     // MARK: RoomCaptureViewDelegate
@@ -58,30 +91,94 @@ final class RoomController: NSObject, ObservableObject, RoomCaptureViewDelegate 
             if let error {
                 self.message = "Fout: \(error.localizedDescription)"
             }
-            self.room = processedResult
+            self.rooms.append(ScannedRoom(name: self.nextName, story: self.nextStory, room: processedResult))
             self.report = RoomReport.text(for: processedResult)
             self.planImage = RoomReport.planImage(for: processedResult)
+            // Volgende naam alvast voorstellen.
+            let used = Set(self.rooms.map(\.name))
+            self.nextName = Self.suggestions.first { !used.contains($0) } ?? "Ruimte \(self.rooms.count + 1)"
         }
     }
 
     // MARK: Opslaan
 
     func save() {
-        guard let room else { return }
-        let base = "Kamer \(Storage.stamp())"
+        guard let last = rooms.last else { return }
+        let stamp = Storage.stamp()
+        let base = "Kamer \(stamp)"
         do {
-            try room.export(to: Storage.url(base + ".usdz"), exportOptions: .parametric)
+            try last.room.export(to: Storage.url(base + ".usdz"), exportOptions: .parametric)
             try report.write(to: Storage.url(base + " maten.txt"), atomically: true, encoding: .utf8)
             if let png = planImage?.pngData() {
                 try png.write(to: Storage.url(base + " plattegrond.png"))
             }
             let pdf = RoomReport.pdf(plan: planImage, report: report)
             try pdf.write(to: Storage.url(base + ".pdf"))
-            message = "Opgeslagen als ‘\(base)’: PDF, 3D-model (USDZ), plattegrond (PNG) en maten (TXT)."
+            let house = "Woning \(stamp).preppro.json"
+            try HouseExport.json(rooms).write(to: Storage.url(house))
+            message = "Opgeslagen: ‘\(house)’ (\(rooms.count) \(rooms.count == 1 ? "ruimte" : "ruimtes"), voor PrepPro) en van de laatste ruimte PDF, USDZ, PNG en TXT."
             Haptics.notify(.success)
         } catch {
             message = "Opslaan mislukt: \(error.localizedDescription)"
         }
+    }
+}
+
+/// Woningbestand voor PrepPro. Eigen, eenvoudig formaat (meters, y omhoog, AR-wereldcoördinaten):
+/// per ruimte muren/deuren/ramen/openingen als lijnstukken op de vloer, en objecten (wastafel, toilet …).
+enum HouseExport {
+    static func d(_ v: Float) -> Double { (Double(v) * 1000).rounded() / 1000 }
+
+    static func surface(_ s: CapturedRoom.Surface) -> [String: Any] {
+        let t = s.transform
+        let c = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let dir = simd_normalize(SIMD3<Float>(t.columns.0.x, t.columns.0.y, t.columns.0.z))
+        let half = s.dimensions.x / 2
+        let a = c - dir * half, b = c + dir * half
+        var out: [String: Any] = [
+            "id": s.identifier.uuidString,
+            "a": [d(a.x), d(a.z)],
+            "b": [d(b.x), d(b.z)],
+            "y0": d(c.y - s.dimensions.y / 2),
+            "h": d(s.dimensions.y),
+            "w": d(s.dimensions.x),
+        ]
+        if case .door(let isOpen) = s.category { out["open"] = isOpen }
+        return out
+    }
+
+    static func object(_ o: CapturedRoom.Object) -> [String: Any] {
+        let t = o.transform
+        let c = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        return [
+            "id": o.identifier.uuidString,
+            "cat": String(describing: o.category),
+            "c": [d(c.x), d(c.y), d(c.z)],
+            "size": [d(o.dimensions.x), d(o.dimensions.y), d(o.dimensions.z)],
+            "yaw": d(atan2(t.columns.0.z, t.columns.0.x)),
+        ]
+    }
+
+    static func json(_ rooms: [ScannedRoom]) throws -> Data {
+        let list: [[String: Any]] = rooms.map { r in
+            [
+                "name": r.name,
+                "story": r.story,
+                "walls": r.room.walls.map(surface),
+                "doors": r.room.doors.map(surface),
+                "windows": r.room.windows.map(surface),
+                "openings": r.room.openings.map(surface),
+                "objects": r.room.objects.map(object),
+            ]
+        }
+        let root: [String: Any] = [
+            "format": "preppro-roomplan",
+            "version": 1,
+            "app": "LiDAR Scan",
+            "created": ISO8601DateFormatter().string(from: Date()),
+            "rooms": list,
+        ]
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
     }
 }
 
@@ -289,57 +386,109 @@ struct RoomScreen: View {
     @StateObject private var c = RoomController()
 
     var body: some View {
-        Group {
-            if c.isScanning || c.isProcessing || c.room == nil {
-                ZStack {
-                    if c.isScanning || c.isProcessing {
-                        RoomCaptureContainer(controller: c).ignoresSafeArea()
+        ZStack {
+            // De scanweergave blijft tussen ruimtes in beeld (onder het resultaat), zodat de AR-sessie doorloopt.
+            if c.sessionActive {
+                RoomCaptureContainer(controller: c).ignoresSafeArea()
+            }
+            if c.isScanning || c.isProcessing {
+                VStack {
+                    Spacer()
+                    if !c.message.isEmpty { Text(c.message).font(.footnote).padding(8) }
+                    if c.isProcessing {
+                        ProgressView("Plattegrond maken…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                     } else {
-                        VStack(spacing: 12) {
-                            Image(systemName: "square.split.bottomrightquarter")
-                                .font(.system(size: 60))
-                            Text("Kamer scannen").font(.title2.bold())
-                            Text("Loop langzaam door de ruimte en richt op muren, deuren en ramen. Je krijgt een 3D-model, plattegrond met maten en een lijst met oppervlaktes.")
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal)
-                        }
+                        Text("\(c.nextName) · \(c.nextStory == 0 ? "begane grond" : "verdieping \(c.nextStory)")")
+                            .font(.footnote.bold()).padding(6).background(.regularMaterial, in: Capsule())
+                        PillButton(title: "Klaar met deze ruimte", systemImage: "checkmark.circle", tint: .green) { c.stop() }
                     }
-                    VStack {
-                        Spacer()
-                        if !c.message.isEmpty { Text(c.message).font(.footnote).padding(8) }
-                        if c.isProcessing {
-                            ProgressView("Plattegrond maken…")
-                        } else if c.isScanning {
-                            PillButton(title: "Klaar", systemImage: "checkmark.circle", tint: .green) { c.stop() }
-                        } else {
-                            PillButton(title: "Start kamerscan", systemImage: "play.circle", tint: .blue) { c.start() }
-                        }
-                    }
-                    .padding()
                 }
+                .padding()
+            } else if c.rooms.isEmpty {
+                intro
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let img = c.planImage {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
-                        Text(c.report)
-                            .font(.footnote.monospaced())
-                            .textSelection(.enabled)
-                        if !c.message.isEmpty { Text(c.message).foregroundStyle(.green) }
-                        HStack {
-                            PillButton(title: "Opslaan", systemImage: "square.and.arrow.down", tint: .green) { c.save() }
-                            PillButton(title: "Nieuwe scan", systemImage: "arrow.counterclockwise", tint: .blue) { c.start() }
-                        }
-                    }
-                    .padding()
-                }
+                result
             }
         }
-        .onDisappear { if c.isScanning { c.captureView.captureSession.stop(); c.isScanning = false } }
+        .onDisappear { if c.sessionActive { c.endSession() } }
+    }
+
+    private var namePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Naam van de ruimte", text: $c.nextName)
+                .textFieldStyle(.roundedBorder)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(RoomController.suggestions, id: \.self) { s in
+                        Button(s) { c.nextName = s }
+                            .buttonStyle(.bordered)
+                            .tint(c.nextName == s ? .blue : .gray)
+                    }
+                }
+            }
+            Stepper(c.nextStory == 0 ? "Begane grond" : "Verdieping \(c.nextStory)", value: $c.nextStory, in: 0...4)
+        }
+    }
+
+    private var intro: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                Image(systemName: "square.split.bottomrightquarter")
+                    .font(.system(size: 60))
+                Text("Kamer of woning scannen").font(.title2.bold())
+                Text("Scan ruimte voor ruimte in één keer. Loop tussen de ruimtes rustig door met de telefoon omhoog, dan komen ze in PrepPro op de goede plek naast elkaar. Richt op muren, deuren, ramen, wastafel en toilet.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                namePicker
+                if !c.message.isEmpty { Text(c.message).font(.footnote) }
+                PillButton(title: "Start eerste ruimte", systemImage: "play.circle", tint: .blue) { c.startHouse() }
+            }
+            .padding()
+        }
+        .background(Color(.systemBackground))
+    }
+
+    private var result: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Woningscan").font(.title2.bold())
+                ForEach($c.rooms) { $r in
+                    HStack {
+                        TextField("Naam", text: $r.name).textFieldStyle(.roundedBorder)
+                        Stepper(r.story == 0 ? "BG" : "V\(r.story)", value: $r.story, in: 0...4).fixedSize()
+                    }
+                    Text("\(r.room.walls.count) muren · \(r.room.doors.count) deuren · \(r.room.windows.count) ramen · \(r.room.objects.count) objecten")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let img = c.planImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                Divider()
+                Text("Volgende ruimte").font(.headline)
+                namePicker
+                if !c.message.isEmpty { Text(c.message).foregroundStyle(.green) }
+                HStack {
+                    PillButton(title: "Volgende ruimte", systemImage: "plus.circle", tint: .blue) { c.scanNext() }
+                    PillButton(title: "Opslaan", systemImage: "square.and.arrow.down", tint: .green) { c.save() }
+                }
+                Button("Klaar, camera uit") { c.endSession() }
+                    .disabled(!c.sessionActive)
+                Button("Nieuwe woning beginnen", role: .destructive) {
+                    c.endSession()
+                    c.rooms = []
+                    c.message = ""
+                }
+                DisclosureGroup("Maten laatste ruimte") {
+                    Text(c.report)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+            .padding()
+        }
+        .background(Color(.systemBackground))
     }
 }
